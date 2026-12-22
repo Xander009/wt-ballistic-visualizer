@@ -15,6 +15,7 @@ import csv
 import io
 import json
 import math
+import os
 import re
 import shutil
 import struct
@@ -712,14 +713,22 @@ def extract_objects(game, maps, tmp, out_dir):
         print(f"no objects or ground colours: {OBJECTS_EXE} is not built (see README)", file=sys.stderr)
         return
     print("exporting objects, trees and ground colours ...")
-    jobs = tmp / "objects_jobs.txt"
     # shortcut: the exporter splits job lines on whitespace, so tmp must not contain spaces (tempfile's dir has none)
     base = {m["name"]: tmp / m["name"].replace(".", "_") for m in maps}  # the exporter replaces the extension
-    jobs.write_text("".join(f"{m['level']} {base[m['name']]} {m['ox']} {m['oz']} {m['cell']} {m['width']} {m['height']}{' ' + str(m['placements']) if 'placements' in m else ''}\n" for m in maps))
-    r = subprocess.run([str(OBJECTS_EXE), str(game), str(jobs)], capture_output=True, text=True, encoding="utf-8", errors="replace")
-    print(r.stdout, end="")
-    if r.returncode:
-        print(r.stderr.strip().splitlines()[-1] if r.stderr.strip() else "wtv-objects failed", file=sys.stderr)
+    lines = [f"{m['level']} {base[m['name']]} {m['ox']} {m['oz']} {m['cell']} {m['width']} {m['height']}{' ' + str(m['placements']) if 'placements' in m else ''}\n" for m in maps]
+    # one exporter per core (each holds 1-3 GB); every level is its own job, so they can run side by side
+    n = max(1, min(len(lines), (os.cpu_count() or 2) // 2))
+    procs = []
+    for k in range(n):
+        jobs = tmp / f"objects_jobs_{k}.txt"
+        jobs.write_text("".join(lines[k::n]))  # every n-th job, so the large whole-level jobs are spread out
+        procs.append(subprocess.Popen([str(OBJECTS_EXE), str(game), str(jobs)], stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                      text=True, encoding="utf-8", errors="replace"))
+    for p in procs:
+        out, err = p.communicate()
+        print(out, end="")
+        if p.returncode:
+            print(err.strip().splitlines()[-1] if err.strip() else "wtv-objects failed", file=sys.stderr)
     for m in maps:
         src = base[m["name"]].with_suffix(".obj")
         if src.exists():
