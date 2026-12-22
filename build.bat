@@ -27,7 +27,7 @@ if not %pick%==2 (
   cargo run --release --bin bundle -- --max || goto :fail
 )
 echo.
-echo Done: the exes are in dist\
+echo Done: the WIN exes are in dist\
 goto :end
 
 :fail

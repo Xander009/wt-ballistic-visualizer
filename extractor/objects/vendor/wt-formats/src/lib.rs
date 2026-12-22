@@ -31,6 +31,7 @@ pub mod geom_node_tree;
 pub mod grp;
 pub mod meshopt;
 mod reader;
+pub mod scene;
 mod unpack;
 
 pub use error::{Error, Result};

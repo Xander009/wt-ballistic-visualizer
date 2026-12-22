@@ -136,6 +136,7 @@ where
     w.write_all(MAGIC)?;
     w.flush()?;
     drop(w);
+    std::fs::set_permissions(&tmp, std::fs::metadata(exe)?.permissions())?; // Linux: keep it executable
     std::fs::rename(&tmp, out)?;
     Ok((index.len(), std::fs::metadata(out)?.len()))
 }

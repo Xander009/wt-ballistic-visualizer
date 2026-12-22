@@ -1,6 +1,7 @@
 //! Make the self-contained build: the app with the data appended (see src/store.rs).
-//!   cargo build --release && cargo run --release --bin bundle [-- [--max] [<data dir> [<out.exe>]]]
-//! Writes ../dist/WT-Ballistic-Visualizer-Lite.exe, or with --max ../dist/WT-Ballistic-Visualizer-Max.exe: the
+//!   cargo build --release && cargo run --release --bin bundle [-- [--max] [--win] [<data dir> [<out>]]]
+//! For the system it runs on, or with --win for Windows from wtv.exe beside it (the data is the same for both).
+//! Writes ../dist/WT-Ballistic-Visualizer-Lite-LIN (Linux) or -WIN.exe (Windows), with --max ...-Max-LIN / -WIN.exe: the
 //! same plus each whole level around its tank map (maps/*.far.*, extract.py --far) and the missions' object
 //! groups (maps/*.groups.*: airfields, heli pads) with their ground slabs (slabs/*). Lite leaves those out. To keep both small:
 //! - tank models: only a Leopard 2A4 (shown at A for every tank) and the T-72A at B
@@ -26,10 +27,11 @@ const LITE_GROUND_PX: u32 = 2048;
 fn main() -> Result<()> {
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let max = std::env::args().any(|a| a == "--max");
-    let args: Vec<String> = std::env::args().skip(1).filter(|a| a != "--lite" && a != "--max").collect(); // --lite: the old flag
+    let win = cfg!(windows) || std::env::args().any(|a| a == "--win");
+    let args: Vec<String> = std::env::args().skip(1).filter(|a| !["--lite", "--max", "--win"].contains(&a.as_str())).collect(); // --lite: the old flag
     let data = args.first().map(PathBuf::from).unwrap_or_else(|| root.join("../data"));
-    let out = args.get(1).map(PathBuf::from).unwrap_or_else(|| root.join(if max { "../dist/WT-Ballistic-Visualizer-Max.exe" } else { "../dist/WT-Ballistic-Visualizer-Lite.exe" }));
-    let exe = std::env::current_exe()?.with_file_name("wtv.exe");
+    let out = args.get(1).map(PathBuf::from).unwrap_or_else(|| root.join(format!("../dist/WT-Ballistic-Visualizer-{}-{}", if max { "Max" } else { "Lite" }, if win { "WIN.exe" } else { "LIN" })));
+    let exe = std::env::current_exe()?.with_file_name(if win { "wtv.exe" } else { "wtv" });
     anyhow::ensure!(exe.exists(), "{} not found: run `cargo build --release` first", exe.display());
     anyhow::ensure!(data.join("index.js").exists(), "{} has no index.js: run the extractor first", data.display());
 

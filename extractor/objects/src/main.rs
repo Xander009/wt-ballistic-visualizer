@@ -17,6 +17,13 @@
 //! texture's alpha, 1 opaque. Parts that only blend the slab into the landmesh, grime decals that modulate the
 //! ground (stains, leaks, tyre marks: noise at the app's 0.5 to 2 m) and placeholder textures are left out.
 //!
+//! `wtv-objects <game dir> guns` reads `<model> <node>` lines and prints `<model> <node> <height>`: how high over the
+//! ground the node (a gun's pivot) sits in the tank's skeleton, metres. Models or nodes not found are left out.
+//!
+//! `wtv-objects <game dir> land <level> <ox> <oz> <cell> <width> <height> <out>` writes the height of the landmesh at every
+//! point of the grid to `<out>` (f32, -inf where there is none; the ground is the higher of it and the heightmap) and prints
+//! the lakes that have their own height, a line per triangle: `<y> <x> <z> <x> <z> <x> <z>`.
+//!
 //! `.obj`, little endian, every block 4-byte aligned:
 //! ```text
 //! "WTVO" u32 version=2
@@ -31,18 +38,21 @@
 //! u32 trees; per tree: u32 model, f32 x, y, z, scale
 //! ```
 //! `.ground`: u32 w, u32 h, rgba[w*h], row 0 at the smallest z: the land classes' colour maps blended by
-//! their weights, over the heightmap's extent. Then u8 detail[w*h] (which detail texture, 255 none, see
+//! their weights, over the heightmap's extent, with the landmesh's decals (roads) on top. Then u8 detail[w*h] (which detail texture, 255 none, see
 //! bake_details) and u32 n; per detail texture: f32 tile metres, u32 side, u8 luminance[side*side] (mean 128).
 //! Tree models' rgba[3] is the crown shape: 0 broadleaf, 1 conifer, 2 palm, 3 bush.
 //!
 //! Shot collision (`roof`): objects whose bullet-traceable collision is at least 2.5 m tall and 6 m² in plan,
 //! flattened to the highest collision surface per grid point, so they act as solid columns.
 
+mod land;
+
 use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
 use anyhow::{bail, Context, Result};
+use wt_formats::geom_node_tree::GeomNodeTree;
 use wt_formats::grp::{class_id, GrpPack};
 use wt_unpack::blk::{Block, Value};
 use wt_unpack::collision::{Collision, CollisionNode, NodeKind, COLLISION};
@@ -63,6 +73,8 @@ const GRID_SCALE: f32 = 0.05;
 /// Render LOD: the one the game uses at this distance, coarser while over the triangle budget
 const LOD_DISTANCE: f32 = 60.0;
 const MAX_TRIS: usize = 6000;
+/// A building keeps a level over that budget, up to this many triangles, when the next one is a bare box
+const BOX_TRIS: usize = 25000;
 /// Ground colour image: at most this many pixels per side, at most this fine
 const GROUND_PX: f32 = 4096.0;
 const GROUND_MIN_TEXEL: f32 = 0.5;
@@ -167,8 +179,35 @@ fn str_param<'a>(b: &'a Block, key: &str) -> Option<&'a str> {
     b.params.iter().find(|(n, _)| n == key).and_then(|(_, v)| if let Value::Str(s) = v { Some(s.as_str()) } else { None })
 }
 
-/// Material class and colour texture of each material of a model (riDesc.bin), as scene.rs reads them
-fn materials(desc: Option<&Block>) -> Vec<(String, Option<String>)> {
+/// A material of a model: its class, its textures t0 to t6, the power its blending mask (t1) is raised to, and its
+/// `top_projection`
+#[derive(Clone, Default)]
+struct Mat {
+    class: String,
+    tex: [Option<String>; 7],
+    gamma: f32,
+    top: Option<[f32; 3]>,
+}
+
+fn number(par: &str, key: &str) -> Option<f32> {
+    par.lines().find_map(|l| l.trim().strip_prefix(key)?.strip_prefix('=')?.trim().parse().ok())
+}
+
+/// Where a material's second detail lies only on faces that look up (moss, snow, sand): the upward part of the normal
+/// from which it shows and at which it is full, and how much of the overlay it takes
+fn top_projection(par: &str) -> Option<[f32; 3]> {
+    number(par, "top_projection").filter(|v| *v >= 1.0)?;
+    Some([("top_projection_from", 0.0), ("top_projection_to", 0.0), ("top_projection_detail2_modulate", 1.0)].map(|(k, d)| number(par, k).unwrap_or(d)))
+}
+
+/// The power of a layered material's blending mask, from its parameters: the game picks one in a range per object
+fn mask_gamma(par: &str) -> f32 {
+    let get = |k: &str| number(par, k).unwrap_or(1.0);
+    ((get("mask_gamma_start") + get("mask_gamma_end")) / 2.0).max(0.0)
+}
+
+/// Materials of a model (riDesc.bin), as scene.rs reads them
+fn materials(desc: Option<&Block>) -> Vec<Mat> {
     let Some(desc) = desc else { return Vec::new() };
     let tex: Vec<&str> = desc
         .blocks
@@ -181,8 +220,9 @@ fn materials(desc: Option<&Block>) -> Vec<(String, Option<String>)> {
         .iter()
         .map(|m| {
             let class = str_param(m, "cls").unwrap_or("").to_string();
-            let colour = m.params.iter().find(|(n, _)| n == "t0").and_then(|(_, v)| if let Value::Int(i) = v { tex.get(*i as usize) } else { None }).map(|s| s.to_string());
-            (class, colour)
+            let slot = |k: usize| m.params.iter().find(|(n, _)| *n == format!("t{k}")).and_then(|(_, v)| if let Value::Int(i) = v { tex.get(*i as usize) } else { None }).map(|s| s.to_string());
+            let par = str_param(m, "par").unwrap_or("");
+            Mat { class, tex: [0, 1, 2, 3, 4, 5, 6].map(slot), gamma: mask_gamma(par), top: top_projection(par) }
         })
         .collect()
 }
@@ -217,6 +257,38 @@ impl Ctx {
         c
     }
 
+    /// Average colour of a material where the normal's upward part is `up`. t0 of a layered one is only an overlay, grey where it changes nothing (plain grey for
+    /// trenches), over the details t3 and t5.
+    /// shortcut: the game also tints many of them from the level's palette, another colour per placed object, and blends
+    /// the foot of rocks and trenches into the ground; `up` is the model's own, so moss is misplaced on tilted rocks
+    fn surface(&mut self, m: &Mat, up: f32) -> Option<[u8; 4]> {
+        let t0 = m.tex[0].as_ref()?;
+        let layers = ["rendinst_layered", "rendinst_mask_layered", "rendinst_single_layer_overlay", "layered_static"];
+        let Some(first) = m.tex[3].as_ref().filter(|_| layers.iter().any(|l| m.class.starts_with(l))) else { return self.colour(t0, false) };
+        let second = m.tex[5].as_ref().unwrap_or(first);
+        let masked = m.class.starts_with("rendinst_layered");
+        let top = m.top.map(|t| (t, (up * 16.0).round() / 16.0));
+        let key = format!("{t0}|{first}|{second}|{:?}|{}|{top:?}", m.tex[1].as_ref().filter(|_| masked), m.gamma);
+        if let Some(c) = self.tex_colour.get(&key) {
+            return *c;
+        }
+        let small = |n: &str| self.textures.decode(n, 64).ok().flatten().map(|i| i.rgba);
+        let mean = |px: &[u8]| [0, 1, 2, 3].map(|k| px.chunks_exact(4).map(|p| f32::from(p[k])).sum::<f32>() / (px.len() / 4).max(1) as f32);
+        let mask = m.tex[1].as_ref().filter(|_| masked).and_then(|n| small(n)).map_or(vec![1.0], |px| {
+            // eight evenly spread values of the mask stand for all of it
+            let mut v: Vec<u8> = px.chunks_exact(4).map(|p| p[0]).collect();
+            v.sort_unstable();
+            (0..8).filter_map(|k| v.get((2 * k + 1) * v.len() / 16)).map(|&x| (f32::from(x) / 255.0).powf(m.gamma)).collect()
+        });
+        let c = match (small(t0), small(first), small(second)) {
+            (Some(o), Some(a), Some(b)) => Some(layered(&o, &mask, mean(&a), mean(&b), top)),
+            _ => None,
+        }
+        .or_else(|| self.colour(t0, false));
+        self.tex_colour.insert(key, c);
+        c
+    }
+
     fn classify(&mut self, name: &str) -> Kind {
         if name == RUNWAY {
             // a concrete unit square; the placement scales it to the runway or pad (see extract.py expand_group)
@@ -226,7 +298,7 @@ impl Ctx {
         }
         let model = resource(&self.index, REND_INST, name).ok().flatten().and_then(|d| RiModel::parse(&d).ok());
         let mats = materials(self.descs.get(name));
-        let leafy = model.as_ref().is_some_and(|m| m.has_impostor) || mats.iter().any(|(c, _)| is_facing_leaves(c));
+        let leafy = model.as_ref().is_some_and(|m| m.has_impostor) || mats.iter().any(|m| is_facing_leaves(&m.class));
         if leafy {
             let Some(m) = model.as_ref() else { return Kind::Skip };
             if std::env::var_os("WTV_DEBUG_TREES").is_some() {
@@ -246,8 +318,8 @@ impl Ctx {
             // the leaves' material: facing leaf cards, else the colored/leaves tree class (rendinst_tree_colored);
             // plain rendinst_tree is the trunk and branches (bark)
             let rank = |c: &str| if is_facing_leaves(c) { 0 } else if c.contains("colored") || c.contains("leaves") { 1 } else if c.contains("tree") { 2 } else { 3 };
-            let leaf_tex = mats.iter().filter(|(c, t)| t.is_some() && rank(c) < 3).min_by_key(|(c, _)| rank(c));
-            let mut rgba = leaf_tex.and_then(|(_, t)| t.clone()).and_then(|t| self.colour(&t, true)).unwrap_or([70, 95, 50, 255]);
+            let leaf_tex = mats.iter().filter(|m| m.tex[0].is_some() && rank(&m.class) < 3).min_by_key(|m| rank(&m.class));
+            let mut rgba = leaf_tex.and_then(|m| m.tex[0].clone()).and_then(|t| self.colour(&t, true)).unwrap_or([70, 95, 50, 255]);
             // The game tints rendinst_tree_colored leaves at run time (the tint is not in the files), so their
             // textures are dark: lift to a foliage brightness keeping the hue (approximation, at most 3x)
             let peak = rgba[0].max(rgba[1]).max(rgba[2]).max(1);
@@ -343,22 +415,20 @@ impl Ctx {
         (!m.idx.is_empty()).then_some(m)
     }
 
-    fn render_mesh(&mut self, model: &RiModel, mats: &[(String, Option<String>)]) -> Option<Mesh> {
+    fn render_mesh(&mut self, model: &RiModel, mats: &[Mat]) -> Option<Mesh> {
         let last = if model.has_impostor { model.lods.len().checked_sub(2)? } else { model.lods.len().checked_sub(1)? };
-        let mut lod = model.lod_for_distance(LOD_DISTANCE).min(last);
-        while lod < last && model.triangles(lod) > MAX_TRIS {
-            lod += 1;
-        }
+        let tris: Vec<usize> = (0..=last).map(|l| model.triangles(l)).collect();
+        let lod = pick_lod(&tris, model.lod_for_distance(LOD_DISTANCE).min(last));
         let mut m = Mesh { pos: Vec::new(), nrm: Vec::new(), rgba: Vec::new(), idx: Vec::new() };
         let mut remap: HashMap<(usize, usize, u32), u32> = HashMap::new();
         for e in &model.lods.get(lod)?.elems {
-            let (class, tex) = mats.get(e.material).cloned().unwrap_or_default();
-            if class.contains("decal") || class.contains("baked_impostor") || is_facing_leaves(&class) {
+            let mat = mats.get(e.material).cloned().unwrap_or_default();
+            if mat.class.contains("decal") || mat.class.contains("baked_impostor") || is_facing_leaves(&mat.class) {
                 continue;
             }
-            let rgba = tex.and_then(|t| self.colour(&t, false)).unwrap_or([150, 145, 135, 255]);
             let vd = &model.vdata[e.vdata];
             let Some(range) = vd.indices.get(e.first_index..e.first_index + e.triangles * 3) else { continue };
+            let mut colours: HashMap<i32, [u8; 4]> = HashMap::new(); // by sixteenths of the normal's upward part
             let mut tri = Vec::with_capacity(3);
             for &raw in range {
                 let v = raw as usize + e.base_vertex;
@@ -369,7 +439,8 @@ impl Ctx {
                         let Ok(vx) = model.vertex(vd, v) else { break };
                         m.pos.push(vx.pos);
                         m.nrm.push(vx.normal);
-                        m.rgba.push(rgba);
+                        let up = if mat.top.is_some() { (vx.normal[1] * 16.0).round() } else { 16.0 };
+                        m.rgba.push(*colours.entry(up as i32).or_insert_with(|| self.surface(&mat, up / 16.0).unwrap_or([150, 145, 135, 255])));
                         let i = (m.pos.len() - 1) as u32;
                         remap.insert(key, i);
                         i
@@ -384,6 +455,39 @@ impl Ctx {
         }
         (!m.idx.is_empty()).then_some(m)
     }
+}
+
+/// Average colour of a layered material (`layered.dshl`, `rendinst_layered.md` in the Dagor Engine): the overlay's RGBA
+/// pixels multiply the details twice over; its alpha times the blending mask, and then the details' relief (alpha),
+/// choose between detail `a` (0) and `b` (1). `top`: the top projection and the normal's upward part
+/// (`rendinst_top_projection_inc.dshl`).
+fn layered(overlay: &[u8], mask: &[f32], a: [f32; 4], b: [f32; 4], top: Option<([f32; 3], f32)>) -> [u8; 4] {
+    let (fade, clean) = top.map_or((1.0, 0.0), |([from, to, modulate], up)| (((up - from) / (to - from + 0.01)).clamp(0.0, 1.0), 1.0 - modulate));
+    let relief = b[3] * fade;
+    let mut sum = [0.0; 3];
+    for p in overlay.chunks_exact(4) {
+        for m in mask {
+            let w = f32::from(p[3]) / 255.0 * m;
+            let w = relief * w / (a[3] + (relief - a[3]) * w + 0.001);
+            let w = ((-8.0 / 3.0 * w * w + 4.0 * w - 1.0 / 3.0) * w).clamp(0.0, 1.0);
+            for k in 0..3 {
+                let over = f32::from(p[k]) / 127.5;
+                sum[k] += ((over + (1.0 - over) * w * clean) * (a[k] + (b[k] - a[k]) * w)).clamp(0.0, 255.0);
+            }
+        }
+    }
+    let [r, g, b] = sum.map(|v| (v / (overlay.len() / 4 * mask.len()).max(1) as f32).round() as u8);
+    [r, g, b, 255]
+}
+
+/// The level of detail to draw, from the triangles of each: `from` or the first coarser one under the budget. A drop to
+/// under a quarter of the triangles means a bare box without windows, balconies and roof edges, taken only from BOX_TRIS up.
+fn pick_lod(tris: &[usize], from: usize) -> usize {
+    let mut lod = from;
+    while lod + 1 < tris.len() && tris[lod] > MAX_TRIS && (tris[lod] > BOX_TRIS || tris[lod + 1] * 4 >= tris[lod]) {
+        lod += 1;
+    }
+    lod
 }
 
 fn face_normal(t: &Tri) -> [f32; 3] {
@@ -706,6 +810,14 @@ fn export(ctx: &mut Ctx, game: &Path, level: &str, out: &Path, g: Grid, placemen
         }
     }
 
+    if !tagged {
+        for (mesh, tm) in land::built_in(ctx, &lv, &g, &mut roof)? {
+            used.push(mesh);
+            insts.push(((used.len() - 1) as u32, tm));
+            st.drawn += 1;
+        }
+    }
+
     let mut b: Vec<u8> = Vec::new();
     b.extend_from_slice(b"WTVO");
     b.extend_from_slice(&2u32.to_le_bytes());
@@ -779,8 +891,9 @@ fn export(ctx: &mut Ctx, game: &Path, level: &str, out: &Path, g: Grid, placemen
             let baker = GroundBaker::new(weights, &gm.classes, maps, corner);
             let rect = [g.ox - g.cell / 2.0, g.oz - g.cell / 2.0, g.ox + (g.w as f32 - 0.5) * g.cell, g.oz + (g.h as f32 - 0.5) * g.cell];
             let texel = ((rect[2] - rect[0]).max(rect[3] - rect[1]) / GROUND_PX).max(GROUND_MIN_TEXEL);
-            let img = baker.bake(rect, texel);
-            let (idx, details) = bake_details(ctx, &gm.classes, baker.weights(), corner, rect, texel, img.width, img.height, level);
+            let mut img = baker.bake(rect, texel);
+            let (mut idx, details) = bake_details(ctx, &gm.classes, baker.weights(), corner, rect, texel, img.width, img.height, level);
+            land::decals(ctx, &lv, [rect[0], rect[1]], texel, (img.width as usize, img.height as usize), &mut img.rgba, &mut idx)?;
             let mut gb = Vec::with_capacity(8 + img.rgba.len() * 5 / 4);
             gb.extend_from_slice(&img.width.to_le_bytes());
             gb.extend_from_slice(&img.height.to_le_bytes());
@@ -862,7 +975,7 @@ fn export_slab(ctx: &mut Ctx, name: &str, out: &Path) -> Result<usize> {
         let model = RiModel::parse(&model)?;
         let mats = materials(ctx.descs.get(name));
         for e in &model.lods.first().context("no LOD")?.elems {
-            let Some((class, Some(tex))) = mats.get(e.material) else { continue };
+            let Some(Mat { class, tex: [Some(tex), ..], .. }) = mats.get(e.material) else { continue };
             if class.contains("baked_impostor") || is_facing_leaves(class) {
                 continue;
             }
@@ -906,8 +1019,42 @@ fn export_slab(ctx: &mut Ctx, name: &str, out: &Path) -> Result<usize> {
     Ok(n as usize)
 }
 
+/// See the module's documentation. `wanted`: lines of model (lower case) and node name.
+fn gun_heights(game: &Path, wanted: &str) -> Result<()> {
+    let mut left: HashMap<String, Vec<&str>> = HashMap::new();
+    for l in wanted.lines() {
+        let (model, node) = l.split_once(' ').context("a line needs a model and a node")?;
+        left.entry(model.to_string()).or_default().push(node);
+    }
+    // the patched copy of a pack first: it replaces the base one
+    for root in ["patch/content/base/res/tanks", "content/base/res/tanks"] {
+        let Ok(rd) = fs::read_dir(game.join(root)) else { continue };
+        for path in rd.flatten().map(|e| e.path()).filter(|p| p.extension().is_some_and(|x| x == "grp")) {
+            let file = vehicle::map(&path)?;
+            let Ok(pack) = GrpPack::parse(&file) else { continue };
+            for r in pack.resources.iter().filter(|r| r.class_id == class_id::GEOM_NODE_TREE) {
+                let name = r.name.to_lowercase();
+                let Some(model) = name.strip_suffix("_skeleton") else { continue };
+                let Some(nodes) = left.remove(model) else { continue };
+                let Ok(tree) = GeomNodeTree::parse(pack.data(r)) else { continue };
+                for (node, n) in nodes.iter().filter_map(|node| Some((node, tree.find(node)?))) {
+                    println!("{model} {node} {}", n.wtm[13]);
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 fn main() -> Result<()> {
     let args: Vec<String> = std::env::args().collect();
+    if args.len() == 3 && args[2] == "guns" {
+        return gun_heights(Path::new(&args[1]), &std::io::read_to_string(std::io::stdin())?);
+    }
+    if args.len() == 10 && args[2] == "land" {
+        let g = Grid { ox: args[4].parse()?, oz: args[5].parse()?, cell: args[6].parse()?, w: args[7].parse()?, h: args[8].parse()? };
+        return land::export(Path::new(&args[1]), &args[3], &g, Path::new(&args[9]));
+    }
     if args.len() != 3 {
         bail!("usage: wtv-objects <game dir> <jobs file>");
     }
@@ -960,4 +1107,52 @@ fn main() -> Result<()> {
         bail!("{failed} levels failed");
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_detail_level_within_the_budget_is_taken() {
+        assert_eq!(pick_lod(&[7863, 2307, 206], 0), 1);
+        assert_eq!(pick_lod(&[5000, 100], 0), 0);
+        assert_eq!(pick_lod(&[75874, 48952, 29034, 9713], 0), 3);
+    }
+
+    #[test]
+    fn a_building_is_not_reduced_to_a_bare_box() {
+        // nvrsk_op_3_floors_c, nvrsk_elevator_side_building: the next level has no windows, balconies or roof edges
+        assert_eq!(pick_lod(&[63519, 18856, 1108, 1108], 0), 1);
+        assert_eq!(pick_lod(&[60401, 32522, 16046, 586], 0), 2);
+        assert_eq!(pick_lod(&[30000, 100], 0), 1, "but never more than BOX_TRIS");
+    }
+
+    #[test]
+    fn a_layered_material_has_its_details_colours_not_its_overlays() {
+        let (soil, moss) = ([80.0, 60.0, 40.0, 128.0], [40.0, 90.0, 20.0, 128.0]);
+        let overlay = |grey: u8, alpha: u8| layered(&[grey, grey, grey, alpha], &[1.0], soil, moss, None);
+        assert_eq!(overlay(128, 0), [80, 60, 40, 255], "neutral grey, black mask: detail 1");
+        assert_eq!(overlay(128, 255), [40, 90, 20, 255], "white mask: detail 2");
+        assert_eq!(overlay(64, 0), [40, 30, 20, 255], "a dirty overlay darkens it");
+        assert_eq!(layered(&[128, 128, 128, 255], &[0.0], soil, moss, None), [80, 60, 40, 255], "the two masks multiply");
+    }
+
+    #[test]
+    fn top_projected_detail_lies_only_on_faces_that_look_up() {
+        let (stone, moss) = ([150.0, 150.0, 150.0, 255.0], [40.0, 90.0, 20.0, 255.0]);
+        let top = top_projection("top_projection=1\ntop_projection_from=0.5\ntop_projection_to=0.9\ntop_projection_detail2_modulate=0").unwrap();
+        let at = |up: f32| layered(&[64, 64, 64, 255], &[1.0], stone, moss, Some((top, up)));
+        assert_eq!(at(0.0), [75, 75, 75, 255], "a wall: stone under the overlay");
+        let flat = at(1.0);
+        assert!(flat[1] > 80 && flat[0] < 50, "flat: moss, which the overlay does not darken: {flat:?}");
+        assert_eq!(top_projection("top_projection=0\ntop_projection_from=0.5"), None);
+    }
+
+    #[test]
+    fn mask_gamma_is_read_from_the_material() {
+        assert_eq!(mask_gamma("mask_tile_u=12\nmask_gamma_start=1.3\nmask_gamma_end=2\nuse_painting=0.6"), 1.65);
+        assert_eq!(mask_gamma("mask_gamma_start=-2\nmask_gamma_end=1"), 0.0);
+        assert_eq!(mask_gamma(""), 1.0);
+    }
 }

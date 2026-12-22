@@ -51,7 +51,16 @@ fn data_url_image(url: &str) -> Result<image::RgbaImage> {
 #[derive(Deserialize, Clone)]
 pub struct Gun {
     pub weapon: String,
+    /// elevation limits straight ahead, degrees from the hull's deck
     pub pitch: [f64; 2],
+    /// see scene::Params: the traverse of a gun that can't turn all the way round, and the pitch limits by direction
+    #[serde(default)]
+    pub yaw: Option<[f64; 2]>,
+    #[serde(default)]
+    pub rows: Vec<[f64; 4]>,
+    /// height of the gun's pivot over the ground, m
+    #[serde(default)]
+    pub h: Option<f64>,
     pub shells: Vec<Shell>,
     /// the largest angle a shot leaves the bore line by, horizontal and vertical, degrees (modules researched)
     #[serde(default)]
@@ -147,6 +156,12 @@ pub struct MapMeta {
     pub missions: Vec<Mission>,
     #[serde(default)]
     pub water: Option<f64>,
+    /// lakes above the water plane: height, and x, z of their triangles' corners
+    #[serde(default)]
+    pub lakes: Vec<(f64, Vec<f64>)>,
+    /// the level's own sectors, for missions without a battle area (see scene::battle_sectors): x, z of the north-west corner, a sector's side, the whole grid's side
+    #[serde(default)]
+    pub sectors: Option<[f64; 4]>,
 }
 impl MapMeta {
     pub fn terrain_meta(&self) -> TerrainMeta {

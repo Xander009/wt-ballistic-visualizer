@@ -69,7 +69,7 @@ const SKIN_CONSTANTS_LIMIT: u32 = 4096;
 /// Set in the size of a skinned mesh that is stored in the current format.
 const SKIN_CURRENT_FORMAT: usize = 0x4000_0000;
 
-fn invalid(what: impl Into<String>) -> Error {
+pub(crate) fn invalid(what: impl Into<String>) -> Error {
     Error::invalid(what)
 }
 
@@ -255,7 +255,7 @@ fn channel_bytes(ty: u32) -> Result<usize> {
 
 /// Reads the vertex data that follows the counts of a model or of its skins. `word` is the last of
 /// those counts: it says how the data is stored.
-fn read_vertex_data(r: &mut Reader, word: u32) -> Result<Vec<VData>> {
+pub(crate) fn read_vertex_data(r: &mut Reader, word: u32) -> Result<Vec<VData>> {
     if word & 0xE000_0000 == 0xC000_0000 {
         // Packed: header and buffers together in one block, the header being `word & 0x3FFFFFFF` bytes
         let all = unpack_block(read_block(r)?, unpack::MAX_UNPACKED)?;
@@ -286,7 +286,7 @@ fn read_vertex_data(r: &mut Reader, word: u32) -> Result<Vec<VData>> {
 
 /// The buffers described by the header at the start of `data`, whose vertex and index bytes start at
 /// `payload_at`.
-fn read_buffers(data: &[u8], payload_at: usize) -> Result<Vec<VData>> {
+pub(crate) fn read_buffers(data: &[u8], payload_at: usize) -> Result<Vec<VData>> {
     let mut h = Reader::new(data);
     h.skip(16)?; // a material table, empty when the materials are in dynModelDesc.bin
     let (table_at, count) = (h.size()?, h.size()?);
@@ -342,7 +342,7 @@ fn read_buffers(data: &[u8], payload_at: usize) -> Result<Vec<VData>> {
 /// The elements of the `ShaderMesh` at `at` in `dump` (pointers in it are relative to the start of
 /// `dump`). A mesh has an element table and a second one for its see-through parts; a flag in the
 /// word at +0x20 (bit 31) says the second table is not used.
-fn read_mesh(dump: &[u8], at: usize, buffers: &Checked) -> Result<Vec<Elem>> {
+pub(crate) fn read_mesh(dump: &[u8], at: usize, buffers: &Checked) -> Result<Vec<Elem>> {
     let mut r = Reader::at(dump, at)?;
     let main = (r.size()?, r.size()?);
     r.skip(8)?;
@@ -371,7 +371,7 @@ fn read_mesh(dump: &[u8], at: usize, buffers: &Checked) -> Result<Vec<Elem>> {
 /// The vertex buffers an element can name, with the largest index of each stretch of 1,024 indices of
 /// them, so that the largest index of any range comes without reading all of it (many elements over
 /// one long buffer would otherwise read it once each).
-struct Checked<'a> {
+pub(crate) struct Checked<'a> {
     buffers: &'a [VData],
     block_max: Vec<Vec<u32>>,
 }
@@ -379,7 +379,7 @@ struct Checked<'a> {
 const INDEX_BLOCK: usize = 1024;
 
 impl<'a> Checked<'a> {
-    fn new(buffers: &'a [VData]) -> Self {
+    pub(crate) fn new(buffers: &'a [VData]) -> Self {
         let block_max =
             buffers.iter().map(|b| b.indices.chunks(INDEX_BLOCK).map(|c| c.iter().copied().max().unwrap_or(0)).collect()).collect();
         Checked { buffers, block_max }
@@ -534,7 +534,7 @@ impl DynModel {
     }
 }
 
-fn vertex_bytes(buffer: &VData, index: usize) -> Result<&[u8]> {
+pub(crate) fn vertex_bytes(buffer: &VData, index: usize) -> Result<&[u8]> {
     index
         .checked_mul(buffer.stride)
         .and_then(|start| buffer.vertices.get(start..start.checked_add(buffer.stride)?))

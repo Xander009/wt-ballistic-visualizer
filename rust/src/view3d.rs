@@ -271,6 +271,8 @@ struct Uniforms {
     tiles: [f32; 32],
     cut: [f32; 4],
     cuts: [f32; 4 * MAX_CUTS],
+    sec: [f32; 4],
+    seen: [f32; 4],
 }
 /// Airfield and heli pad patches the whole level's terrain leaves out (more are drawn, over it)
 const MAX_CUTS: usize = 16;
@@ -286,6 +288,7 @@ struct Pipes {
     build: wgpu::RenderPipeline,
     tree: wgpu::RenderPipeline,
     water: wgpu::RenderPipeline,
+    lake: wgpu::RenderPipeline,
     curtain: wgpu::RenderPipeline,
     lines_hidden: wgpu::RenderPipeline,
     lines: wgpu::RenderPipeline,
@@ -329,7 +332,14 @@ struct SceneRes {
     o: (usize, wgpu::Texture),
     det: (usize, wgpu::Texture, wgpu::Texture, [f32; 32]),
     obj: (usize, Vec<Batch>, Vec<TreeBatch>),
+    lakes: Option<(wgpu::Buffer, u32)>,
     bind: Option<wgpu::BindGroup>,
+}
+
+/// The surfaces of a map's lakes (see MapMeta::lakes) and their number of corners.
+fn lakes(device: &wgpu::Device, meta: &crate::data::MapMeta) -> Option<(wgpu::Buffer, u32)> {
+    let v: Vec<f32> = meta.lakes.iter().flat_map(|(y, xz)| xz.chunks_exact(2).flat_map(|c| [c[0] as f32, *y as f32, c[1] as f32])).collect();
+    (!v.is_empty()).then(|| (device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: None, contents: bytemuck::cast_slice(&v), usage: wgpu::BufferUsages::VERTEX }), v.len() as u32 / 3))
 }
 
 /// Max build: the whole level around the tank map, view only: its terrain, colours, objects and trees
@@ -338,6 +348,7 @@ struct FarRes {
     key: (usize, usize),
     batches: Vec<Batch>,
     trees: Vec<TreeBatch>,
+    lakes: Option<(wgpu::Buffer, u32)>,
     bind: wgpu::BindGroup,
 }
 
@@ -406,6 +417,7 @@ impl Gpu {
         use wgpu::VertexFormat as F;
         let attrs = |list: &[(u32, F, u64)]| list.iter().map(|&(l, f, o)| wgpu::VertexAttribute { shader_location: l, format: f, offset: o }).collect::<Vec<_>>();
         let (terrain_g, terrain_n) = (attrs(&[(0, F::Float32x3, 0)]), attrs(&[(1, F::Float32x3, 0)]));
+        let lake_a = attrs(&[(0, F::Float32x3, 0)]);
         let line_a = attrs(&[(0, F::Float32x3, 0), (1, F::Float32x4, 12)]);
         let (bp, bn, bc) = (attrs(&[(0, F::Float32x3, 0)]), attrs(&[(1, F::Snorm8x4, 0)]), attrs(&[(6, F::Unorm8x4, 0)]));
         let bi = attrs(&[(2, F::Float32x3, 0), (3, F::Float32x3, 12), (4, F::Float32x3, 24), (5, F::Float32x3, 36), (7, F::Float32x4, 48)]);
@@ -436,6 +448,7 @@ impl Gpu {
             build: pipe("vs_build", "fs_build", &[vbl(12, vx, leak(bp)), vbl(4, vx, leak(bn)), vbl(4, vx, leak(bc)), vbl(64, ix, leak(bi))], T::TriangleList, true, C::LessEqual, None, 1.0),
             tree: pipe("vs_tree", "fs_tree", &[vbl(28, vx, leak(tv)), vbl(48, ix, leak(ti))], T::TriangleList, true, C::LessEqual, None, 1.0),
             water: pipe("vs_water", "fs_water", &[], T::TriangleStrip, false, C::LessEqual, blend, 1.0),
+            lake: pipe("vs_lake", "fs_water", &[vbl(12, vx, leak(lake_a))], T::TriangleList, false, C::LessEqual, blend, 1.0),
             curtain: pipe("vs_lines", "fs_lines", &[vbl(28, vx, leak(line_a.clone()))], T::TriangleList, false, C::LessEqual, blend, 1.0),
             lines_hidden: pipe("vs_lines", "fs_lines", &[vbl(28, vx, leak(line_a.clone()))], T::LineList, false, C::Always, blend, 0.3), // hidden parts faint
             lines: pipe("vs_lines", "fs_lines", &[vbl(28, vx, leak(line_a))], T::LineList, false, C::LessEqual, blend, 1.0),
@@ -505,7 +518,7 @@ impl Gpu {
         if self.scene.as_ref().is_none_or(|s| s.map_key != map.h16.as_ptr() as usize) {
             let h = texture(&self.device, &self.queue, t.w as u32, t.hh as u32, 1, wgpu::TextureFormat::R32Float, &[bytemuck::cast_slice(&t.h).to_vec()], 4);
             let b = || self.blank.clone();
-            self.scene = Some(SceneRes { map_key: map.h16.as_ptr() as usize, h, c: (0, b()), z: (0, b()), o: (0, b()), det: (0, b(), self.blank_arr.clone(), [4.0; 32]), obj: (0, vec![], vec![]), bind: None });
+            self.scene = Some(SceneRes { map_key: map.h16.as_ptr() as usize, h, c: (0, b()), z: (0, b()), o: (0, b()), det: (0, b(), self.blank_arr.clone(), [4.0; 32]), obj: (0, vec![], vec![]), lakes: lakes(&self.device, &map.meta), bind: None });
         }
         let (device, queue) = (&self.device, &self.queue);
         let s = self.scene.as_mut().unwrap();
@@ -598,7 +611,7 @@ impl Gpu {
                     wgpu::BindGroupEntry { binding: 8, resource: wgpu::BindingResource::Sampler(&self.s_near) },
                 ],
             });
-            self.far = Some(FarRes { key: fk, batches, trees, bind });
+            self.far = Some(FarRes { key: fk, batches, trees, lakes: lakes(device, &f.meta), bind });
         }
         // the mission's airfield and heli pad patches (they come with groups_cur)
         let pk = match (&self.far, &v.groups_cur) { (Some(_), Some(g)) if !g.patches.is_empty() => ptr(&g.obj), _ => 0 };
@@ -1041,6 +1054,7 @@ impl View3D {
         let ln = (LIGHT[0] * LIGHT[0] + LIGHT[1] * LIGHT[1] + LIGHT[2] * LIGHT[2]).sqrt();
         let zsize = v.zones_img.as_ref().map_or(1.0, |z| z.2);
         let ov = v.overlay.as_ref().map_or([0.0; 4], |(o, _)| [o.x0 as f32, o.z0 as f32, (1.0 / o.size) as f32, 1.0]);
+        let sec = v.sectors();
         let u = Uniforms {
             vp: self.vp.map(|x| x as f32),
             eye: [self.eye[0] as f32, self.eye[1] as f32, self.eye[2] as f32, 0.0],
@@ -1054,12 +1068,14 @@ impl View3D {
             tiles: s.det.3,
             cut: [0.0; 4],
             cuts: [0.0; 4 * MAX_CUTS],
+            sec: sec.map_or([0.0, 0.0, 1.0, 0.0], |s| [s.a1[0] as f32, s.a1[1] as f32, s.step as f32, 0.0]),
+            seen: sec.map_or([0.0, 0.0, -9.0, 0.0], |s| [s.view[0] as f32, s.view[1] as f32, s.view[2] as f32, 0.0]), // none: a grid without an inside
         };
         gpu.queue.write_buffer(&gpu.ubuf, 0, bytemuck::bytes_of(&u));
         if let (Some(f), Some(_)) = (&map.far, &gpu.far) {
             let ft = &f.t;
             let water = f.meta.water.unwrap_or(0.0) as f32;
-            // a small terrain's uniforms: no 100 m grid (over kilometres it turns the ground grey), no overlay
+            // a small terrain's uniforms: no sectors (they are the tank map's), no overlay
             let of = |g: &crate::core::Terrain, cuts: [f32; 4 * MAX_CUTS], n: usize| Uniforms {
                 map: [g.ox as f32, g.oz as f32, g.cell as f32, water],
                 uv: [(g.ox - g.cell / 2.0) as f32, (g.oz - g.cell / 2.0) as f32, (1.0 / (g.w as f64 * g.cell)) as f32, (1.0 / (g.hh as f64 * g.cell)) as f32],
@@ -1175,17 +1191,28 @@ impl View3D {
                     rp.draw(0..*n, 0..tb.count);
                 }
             }
-            if map.meta.water.is_some() && v.sw.on(Sw::Water) {
-                rp.set_pipeline(&p.water);
-                rp.draw(0..4, 0..1);
+            let draw_lakes = |rp: &mut wgpu::RenderPass, l: &Option<(wgpu::Buffer, u32)>| {
+                if let Some((vb, n)) = l {
+                    rp.set_pipeline(&p.lake);
+                    rp.set_vertex_buffer(0, vb.slice(..));
+                    rp.draw(0..*n, 0..1);
+                }
+            };
+            if v.sw.on(Sw::Water) {
+                if map.meta.water.is_some() {
+                    rp.set_pipeline(&p.water);
+                    rp.draw(0..4, 0..1);
+                }
+                draw_lakes(&mut rp, &s.lakes);
             }
             if let (Some(f), Some(fr), true) = (&map.far, &gpu.far, v.sw.on(Sw::Water)) {
+                rp.set_bind_group(0, &fr.bind, &[]);
                 if f.meta.water.is_some() {
                     rp.set_pipeline(&p.water);
-                    rp.set_bind_group(0, &fr.bind, &[]);
                     rp.draw(0..4, 0..1);
-                    rp.set_bind_group(0, s.bind.as_ref().unwrap(), &[]);
                 }
+                draw_lakes(&mut rp, &fr.lakes);
+                rp.set_bind_group(0, s.bind.as_ref().unwrap(), &[]);
             }
             if !curtain.is_empty() {
                 rp.set_pipeline(&p.curtain);
@@ -1316,7 +1343,7 @@ fn draw_compass(window: &mut Window, cx: &mut App, x0: f32, y: f32, az: f64, hul
     let head = az.to_degrees();
     let white = color(0xffffff, 0.95);
     window.paint_quad(gpui::fill(Bounds::new(paint::p(x0 - W - 14.0, y), gpui::size(px(2.0 * W + 28.0), px(30.))), color(0x000000, 0.35)));
-    let mono_w = |s: &str, size: f32| s.chars().count() as f32 * size * 0.55; // Consolas advance
+    let mono_w = |s: &str, size: f32| s.chars().count() as f32 * size * if cfg!(windows) { 0.55 } else { 0.6 }; // advance of Consolas, of DejaVu and Noto Sans Mono
     for i in ((head - HALF) / 5.0).ceil() as i64..=((head + HALF) / 5.0).floor() as i64 {
         let d = i * 5;
         let x = x0 + (d as f64 - head) as f32 * k;

@@ -156,7 +156,7 @@ pub struct Table {
     pub n: usize,
     pub ne: usize,
     pub ds: f64,
-    #[cfg_attr(not(test), allow(dead_code))] // elevation of each row; the tests check rows against it
+    /// elevation of each row (rad), evenly spaced
     pub elev: Vec<f64>,
     pub apex: Vec<usize>,
     pub last: Vec<usize>,
@@ -349,8 +349,12 @@ pub struct SweepP {
     pub y_pt: f64,
 }
 
+/// Lowest and highest elevation over the horizon (rad) of a gun at a point aiming along a direction (x, z): what the
+/// tank's limits leave once its hull stands on that ground.
+pub type Limits<'a> = &'a (dyn Fn(Pt, (f64, f64)) -> [f64; 2] + Sync);
+
 /// Reach from A: out[a*n+i] = 1 when some elevation puts the shell into [ground, ground+tgtH] at i*ds on ray a.
-pub fn sweep_reach(t: &Terrain, tab: &Table, a_pt: Pt, p: &SweepP, a0: usize, a1: usize) -> Vec<u8> {
+pub fn sweep_reach(t: &Terrain, tab: &Table, a_pt: Pt, p: &SweepP, lim: Limits, a0: usize, a1: usize) -> Vec<u8> {
     let n = tab.n;
     let y_a = p.y_pt + p.gun_h;
     let mut out = vec![0u8; (a1 - a0) * n];
@@ -370,7 +374,9 @@ pub fn sweep_reach(t: &Terrain, tab: &Table, a_pt: Pt, p: &SweepP, a0: usize, a1
         }
         let ceil = top + p.tgt_h as f32;
         let row0 = (a - a0) * n;
-        for k in 0..tab.ne {
+        let [lo, hi] = lim(a_pt, (dx, dz));
+        let half = (tab.elev[1] - tab.elev[0]) / 2.0;
+        for k in (0..tab.ne).filter(|&k| lo - half <= tab.elev[k] && tab.elev[k] <= hi + half) {
             let (r, ap) = (k * n, tab.apex[k]);
             let mut i = 1;
             while i < n_max {
@@ -409,22 +415,28 @@ pub fn sweep_reach(t: &Terrain, tab: &Table, a_pt: Pt, p: &SweepP, a0: usize, a1
     out
 }
 
-/// Fractional elevation indices where row k passes height dy at column j.
-fn solutions_at(tab: &Table, j: usize, dy: f32, res: &mut Vec<f32>) {
+/// Fractional elevation indices from lo to hi where row k passes height dy at column j.
+fn solutions_at(tab: &Table, j: usize, dy: f32, [lo, hi]: [f32; 2], res: &mut Vec<f32>) {
     res.clear();
     let n = tab.n;
-    let mut pv = tab.y[j] - dy;
-    for k in 1..tab.ne {
+    let k0 = lo.max(0.0) as usize;
+    if k0 >= tab.ne || hi < lo {
+        return;
+    }
+    let mut pv = tab.y[k0 * n + j] - dy;
+    for k in k0 + 1..tab.ne.min(hi.max(0.0).ceil() as usize + 1) {
         let v = tab.y[k * n + j] - dy;
         if !pv.is_nan() && !v.is_nan() && (pv <= 0.0) != (v <= 0.0) {
             res.push((k - 1) as f32 + pv / (pv - v));
         }
         pv = v;
     }
+    res.retain(|k| (lo..=hi).contains(k));
 }
 
 /// Hit target B: bit 1 = lowest-arc solution from a shooter at j*ds on ray a clears terrain, bit 2 = a higher arc.
-pub fn sweep_hit(t: &Terrain, tab: &Table, b_pt: Pt, p: &SweepP, a0: usize, a1: usize) -> Vec<u8> {
+#[allow(clippy::too_many_arguments)]
+pub fn sweep_hit(t: &Terrain, tab: &Table, b_pt: Pt, p: &SweepP, lim: Limits, a0: usize, a1: usize) -> Vec<u8> {
     let n = tab.n;
     let y_b = p.y_pt + p.tgt_h;
     let mut out = vec![0u8; (a1 - a0) * n];
@@ -444,7 +456,9 @@ pub fn sweep_hit(t: &Terrain, tab: &Table, b_pt: Pt, p: &SweepP, a0: usize, a1: 
         let row0 = (a - a0) * n;
         for j in 1..n_max {
             let y_p = g[j] + p.gun_h;
-            solutions_at(tab, j, (y_b - y_p) as f32, &mut sols);
+            let at = Pt { x: b_pt.x + dx * j as f64 * tab.ds, z: b_pt.z + dz * j as f64 * tab.ds };
+            let k_of = |e: f64| ((e - tab.elev[0]) / (tab.elev[1] - tab.elev[0])) as f32;
+            solutions_at(tab, j, (y_b - y_p) as f32, lim(at, (-dx, -dz)).map(k_of), &mut sols);
             for (si, &kf) in sols.iter().enumerate() {
                 let k0 = (tab.ne - 2).min(kf as usize);
                 let w = kf - k0 as f32;
@@ -572,6 +586,7 @@ mod tests {
         Terrain::new(&meta(w, cell), &h16, &[])
     }
     fn sp(n_az: usize, y_pt: f64) -> SweepP { SweepP { n_az, ds: 2.0, range: 150.0, gun_h: 2.0, tgt_h: 1.5, y_pt } }
+    const FREE: fn(Pt, (f64, f64)) -> [f64; 2] = |_, _| [-2.0, 2.0];
     const P: fn(f64, f64) -> Pt = |x, z| Pt { x, z };
 
     #[test]
@@ -589,8 +604,8 @@ mod tests {
         assert!(los_blocked(&tc, P(10.0, 50.0), 2.0, P(190.0, 50.0), 2.0, 1.0).is_some());
         assert!(los_blocked(&t, P(10.0, 50.0), 2.0, P(190.0, 50.0), 2.0, 1.0).is_none());
         let tab = build_table(&l44(), -5.0, 5.0, 0.5, 2.0, -50.0, 150.0, 2.0);
-        let on_roof = sweep_reach(&tc, &tab, P(102.0, 50.0), &sp(4, tc.height_at(102.0, 50.0)), 0, 4);
-        let on_ground = sweep_reach(&tc, &tab, P(102.0, 50.0), &sp(4, 0.0), 0, 4);
+        let on_roof = sweep_reach(&tc, &tab, P(102.0, 50.0), &sp(4, tc.height_at(102.0, 50.0)), &FREE, 0, 4);
+        let on_ground = sweep_reach(&tc, &tab, P(102.0, 50.0), &sp(4, 0.0), &FREE, 0, 4);
         let sum = |v: &[u8]| v.iter().map(|&b| b as u32).sum::<u32>();
         assert_ne!(sum(&on_roof), sum(&on_ground));
     }
@@ -645,6 +660,18 @@ mod tests {
         assert!(two[0] < two[1]);
     }
 
+    /// Aim marks measured in the game (mrad under the bore line, by range) for the BMP-1's PG-9, whose file states no
+    /// Cx: github.com/andrewandjelic/wt-ranging-sights, make_sight.py, MEASURED_DROPS (MIT licence), 2026-11-24.
+    /// Read off screenshots, about 0.1 mrad off throughout; a Cx of 0.33 or 0.37 already misses by more than 0.4.
+    #[test]
+    fn matches_the_games_marks_for_the_pg_9() {
+        let pg9 = shell(665.0, 2.6, 0.073, 0.35);
+        for (d, mrad) in [(200.0, 2.43), (400.0, 4.98), (600.0, 7.85), (800.0, 10.88), (1000.0, 14.28), (1200.0, 17.99), (1400.0, 22.1), (1600.0, 26.6)] {
+            let e = solve_exact(&pg9, d, 0.0, 0.0, -1.0, 5.0)[0];
+            assert!((e * 1000.0 - mrad).abs() < 0.2, "{d} m: {:.2} mrad, the game's {mrad}", e * 1000.0);
+        }
+    }
+
     #[test]
     fn terrain_interpolation() {
         let t = flat(100.0, 2.0, |x, z| 0.1 * x + 0.05 * z);
@@ -676,11 +703,11 @@ mod tests {
         let p = SweepP { n_az: 8, ds: 4.0, range: 1200.0, gun_h: 2.0, tgt_h: 1.5, y_pt: 0.0 };
         let a = P(1500.0, 1500.0);
         let tab = build_table(&l44(), -10.0, 20.0, 0.05, 2.0, -60.0, 1200.0, 4.0);
-        let out = sweep_reach(&flat(3000.0, 4.0, |_, _| 0.0), &tab, a, &p, 0, 8);
+        let out = sweep_reach(&flat(3000.0, 4.0, |_, _| 0.0), &tab, a, &p, &FREE, 0, 8);
         for i in [10, 100, 250] { assert_eq!(out[i], 1, "ray 0 at {} m", i * 4); }
         let ridge = flat(3000.0, 4.0, |_, z| if z > 2300.0 && z < 2320.0 { 60.0 } else { 0.0 });
         let tab = build_table(&l44(), -10.0, 3.0, 0.05, 2.0, -60.0, 1200.0, 4.0);
-        let out = sweep_reach(&ridge, &tab, a, &p, 0, 8);
+        let out = sweep_reach(&ridge, &tab, a, &p, &FREE, 0, 8);
         assert_eq!(out[150], 1);
         assert_eq!(out[260], 0);
     }
@@ -690,7 +717,7 @@ mod tests {
         let ridge = flat(4000.0, 4.0, |_, z| if z > 1800.0 && z < 1830.0 { 40.0 } else { 0.0 });
         let p = SweepP { n_az: 8, ds: 4.0, range: 1000.0, gun_h: 2.0, tgt_h: 1.5, y_pt: 0.0 };
         let tab = build_table(&slow(), 0.0, 89.0, 0.1, 1.5, -60.0, 1000.0, 4.0);
-        let out = sweep_hit(&ridge, &tab, P(2000.0, 1500.0), &p, 0, 1);
+        let out = sweep_hit(&ridge, &tab, P(2000.0, 1500.0), &p, &FREE, 0, 1);
         assert_eq!(out[37] & 1, 1);
         assert_eq!(out[200] & 1, 0);
         assert_eq!(out[200] & 2, 2);

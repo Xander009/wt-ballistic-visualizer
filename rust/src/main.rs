@@ -25,6 +25,7 @@ fn main() {
         let opts = WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(bounds)),
             titlebar: Some(TitlebarOptions { title: Some("WT Ballistic Visualizer".into()), ..Default::default() }),
+            app_id: Some("wt-ballistic-visualizer".into()), // Linux: the name the desktop groups the window by
             ..Default::default()
         };
         cx.open_window(opts, |window, cx| {

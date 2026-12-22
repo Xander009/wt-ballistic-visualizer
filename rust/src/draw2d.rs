@@ -9,7 +9,6 @@ use crate::scene::{self, Shape};
 
 pub fn map(v: &mut Viewer, b: Bounds<Pixels>, window: &mut Window, cx: &mut App) {
     let (ox, oy) = (f32::from(b.origin.x), f32::from(b.origin.y));
-    let (w, h) = (f32::from(b.size.width), f32::from(b.size.height));
     window.paint_quad(gpui::fill(b, color(0x0c0e10, 1.0)));
     let Some(m) = v.map.clone() else { return };
     let t = &m.t;
@@ -48,18 +47,33 @@ pub fn map(v: &mut Viewer, b: Bounds<Pixels>, window: &mut Window, cx: &mut App)
         paint::image(window, &l.img, rect(v, o.x0, o.z0 + o.size, o.size, o.size));
     }
     let sp = |v: &Viewer, x: f64, z: f64| p(ox + v.sx(x), oy + v.sy(z));
-    if v.sw.on(Sw::Grid) && v.view.s > 0.05 {
-        let step = if v.view.s > 0.4 { 100.0 } else { 500.0 };
-        let (x0, x1) = ((v.view.cx - w as f64 / 2.0 / v.view.s) / step, (v.view.cx + w as f64 / 2.0 / v.view.s) / step);
-        let (z0, z1) = ((v.view.cz - h as f64 / 2.0 / v.view.s) / step, (v.view.cz + h as f64 / 2.0 / v.view.s) / step);
-        let g = color(0xffffff, 0.08);
-        for k in x0.ceil() as i64..=x1.floor() as i64 {
-            let x = ox + v.sx(k as f64 * step);
-            paint::stroke(window, &[p(x, oy), p(x, oy + h)], 1.0, g, None, false);
+    if let (Some(sec), true) = (v.sectors(), v.sw.on(Sw::Grid)) {
+        let (cols, rows) = sec.lines();
+        let (a, b) = (sp(v, cols[0], rows[0]), sp(v, cols[cols.len() - 1], rows[rows.len() - 1]));
+        let g = color(0xffffff, 0.22);
+        for x in &cols {
+            let x = sp(v, *x, 0.0).x;
+            paint::stroke(window, &[point(x, a.y), point(x, b.y)], 1.0, g, None, false);
         }
-        for k in z0.ceil() as i64..=z1.floor() as i64 {
-            let y = oy + v.sy(k as f64 * step);
-            paint::stroke(window, &[p(ox, y), p(ox + w, y)], 1.0, g, None, false);
+        for z in &rows {
+            let y = sp(v, 0.0, *z).y;
+            paint::stroke(window, &[point(a.x, y), point(b.x, y)], 1.0, g, None, false);
+        }
+        // the names along the grid's north and west edges, or the view's when those are out of sight (under the buttons)
+        let (top, left) = (a.y.max(p(ox, oy + 42.0).y), a.x.max(p(ox, oy).x));
+        let (c, half) = (color(0xffffff, 0.85), px(5.));
+        let (cols, rows) = sec.names();
+        for (name, x) in &cols {
+            let x = sp(v, *x, 0.0).x;
+            if x > left + px(14.) && top < b.y {
+                paint::text(window, cx, name, point(x - half, top + px(2.)), c, 13.0, true);
+            }
+        }
+        for (name, z) in &rows {
+            let y = sp(v, 0.0, *z).y;
+            if y > top + px(14.) && left < b.x {
+                paint::text(window, cx, name, point(left + px(5.), y - px(8.)), c, 13.0, true);
+            }
         }
     }
     if v.sw.on(Sw::Caps) {

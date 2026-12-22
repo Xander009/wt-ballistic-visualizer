@@ -62,15 +62,30 @@ pub fn compose(map: &LoadedMap) -> RgbaImage {
     out
 }
 
-/// Water over the bare ground below the level's water plane; deeper is darker and more opaque.
-pub fn water(t: &Terrain, level: f64) -> RgbaImage {
+/// Water over the bare ground below the level's water plane; deeper is darker and more opaque. `lakes` (see MapMeta) have
+/// their own height inside their outlines. None when there is neither.
+pub fn water(t: &Terrain, level: Option<f64>, lakes: &[(f64, Vec<f64>)]) -> Option<RgbaImage> {
+    if level.is_none() && lakes.is_empty() {
+        return None;
+    }
     let (w, h) = (t.w, t.hh);
+    let mut top = vec![level.map_or(f32::NEG_INFINITY, |l| l as f32); w * h];
+    for (y, xz) in lakes {
+        for c in xz.chunks_exact(6) {
+            let p = |k: usize| (((c[k] - t.ox) / t.cell) as f32, ((c[k + 1] - t.oz) / t.cell) as f32);
+            let (a, b, d) = (p(0), p(2), p(4));
+            let area = (b.0 - a.0) * (d.1 - a.1) - (d.0 - a.0) * (b.1 - a.1);
+            if area != 0.0 {
+                each_point(a, b, d, area, w, h, |k, _, _, _| top[k] = top[k].max(*y as f32));
+            }
+        }
+    }
     let mut img = RgbaImage::new(w as u32, h as u32);
     let px: &mut [u8] = &mut img;
     for j in 0..h {
         let r = (h - 1 - j) * w;
         for i in 0..w {
-            let d = level as f32 - t.h[j * w + i];
+            let d = top[j * w + i] - t.h[j * w + i];
             if d <= 0.0 {
                 continue;
             }
@@ -82,7 +97,7 @@ pub fn water(t: &Terrain, level: f64) -> RgbaImage {
             px[o + 3] = (255.0 * (0.55 + 0.37 * (d / 4.0).min(1.0))) as u8;
         }
     }
-    img
+    Some(img)
 }
 
 /// Zone layer over the square map extent `size` m from (T.ox - cell/2, T.z1 + cell/2) down-right.
@@ -422,9 +437,24 @@ mod tests {
     use crate::data::{MapMeta, Slab, SlabPart, SlabPlace};
 
     #[test]
+    fn a_lake_fills_its_own_outline_up_to_its_own_height() {
+        // flat ground at 5 m, except a mound of 30 m; level water at 0 stays underground
+        let mut h = vec![5.0; 100];
+        h[2 * 10 + 2] = 30.0;
+        let t = Terrain::grid(h, 10, 10, 10.0, 0.0, 0.0, None);
+        let lake = (20.0, vec![0.0, 0.0, 50.0, 0.0, 0.0, 50.0]); // a triangle in the south-west
+        let img = water(&t, Some(0.0), &[lake]).unwrap();
+        let wet = |x: u32, z: u32| img.get_pixel(x, 9 - z)[3] > 0; // row 0 is the north edge
+        assert!(wet(1, 1) && wet(3, 1));
+        assert!(!wet(4, 4) && !wet(8, 1), "outside the outline");
+        assert!(!wet(2, 2), "the mound stands out of the water");
+        assert!(water(&t, None, &[]).is_none());
+    }
+
+    #[test]
     fn patch_takes_the_tile_inside_the_level_at_its_edge_and_the_slab_colours() {
         // the whole level: flat at 0 over -1000..1000; the tile: flat at 3 over -100..100
-        let meta = MapMeta { name: "far".into(), bounds: None, width: 3, height: 3, cell: 1000.0, ox: -1000.0, oz: -1000.0, hmin: 0.0, hmax: 10.0, missions: vec![], water: None };
+        let meta = MapMeta { name: "far".into(), bounds: None, width: 3, height: 3, cell: 1000.0, ox: -1000.0, oz: -1000.0, hmin: 0.0, hmax: 10.0, missions: vec![], water: None, lakes: vec![], sectors: None };
         let far = LoadedMap::new(meta, vec![0; 9]);
         // a red slab 10 m square at (0..10, 0..10), opaque, its placement 40 m up (a decal: it does not lift the ground)
         let mut tex = RgbaImage::new(2, 2);
@@ -444,7 +474,7 @@ mod tests {
 
     #[test]
     fn airfield_slab_levels_the_ground_and_its_bottom_does_not_paint() {
-        let meta = MapMeta { name: "far".into(), bounds: None, width: 3, height: 3, cell: 1000.0, ox: -1000.0, oz: -1000.0, hmin: 0.0, hmax: 10.0, missions: vec![], water: None };
+        let meta = MapMeta { name: "far".into(), bounds: None, width: 3, height: 3, cell: 1000.0, ox: -1000.0, oz: -1000.0, hmin: 0.0, hmax: 10.0, missions: vec![], water: None, lakes: vec![], sectors: None };
         let far = LoadedMap::new(meta, vec![0; 9]);
         let solid = |c: [u8; 4]| { let mut t = RgbaImage::new(2, 2); t.pixels_mut().for_each(|p| p.0 = c); vec![t] };
         // x0..x1 by z0..z1 at height y, facing up (the data's winding) or down

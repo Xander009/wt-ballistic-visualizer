@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Extract War Thunder ground maps, mission areas and tank shell ballistics into ../data for the app.
 
-Reads the installed game with wt-unpack.exe (vromfs, BLK -> JSON, HM2 heightmap -> 16-bit PNG).
+Reads the installed game with wt-unpack (vromfs, BLK -> JSON, HM2 heightmap -> 16-bit PNG).
 Writes ../data/index.js and ../data/maps/<level>.js (loaded by <script> tags, so file:// works offline).
 
 Usage:  python extract.py [--game "D:\\...\\War Thunder"] [--levels avg_abandoned_factory,avg_berlin] [--far]
@@ -28,21 +28,27 @@ import numpy as np
 from PIL import Image, ImageOps
 
 ROOT = Path(__file__).resolve().parent.parent
-DEFAULT_GAME = r"D:\SteamLibrary\steamapps\common\War Thunder"
+EXE = ".exe" if sys.platform == "win32" else ""
+DEFAULT_GAME = (r"D:\SteamLibrary\steamapps\common\War Thunder" if sys.platform == "win32"
+                else str(Path.home() / ".local/share/Steam/steamapps/common/War Thunder"))
 MAX_GRID = 4096  # heightmaps above this are strided down to keep the browser under ~100 MB
 RUNWAY_LIFT = 2.0  # metres a runway or pad surface floats over its group: the 32 m whole-level ground is too coarse to follow it
 SLAB_PX = 2048  # largest side of a slab texture kept (the app draws airfields at about 2 m, heli pads at 0.5 m)
 SLAB_TILE = 8  # metres per landmesh height around airfields and heli pads
 SLAB_MARGIN = 96  # metres of that detail kept around a slab
+# Drag coefficient of a shell whose file states none. The default is not in the data files; two sight generators measured
+# it in game (github.com/andrewandjelic/wt-ranging-sights on the M66 and PG-9, github.com/ShubbeLeontij/sightgenerator).
+DEFAULT_CX = 0.35
 FAR_CELL = 32  # metres per grid step of the whole-level (--far) terrain: about 2048 x 2048 on a 65 km level
 
 
 def find_wt_unpack(arg):
     if arg:
         return Path(arg)
-    hits = sorted(ROOT.glob("wt-unpack*/wt-unpack.exe"))
+    # a release download next to the project, else the build of wt-unpack-src
+    hits = sorted(ROOT.glob(f"wt-unpack-src/target/release/wt-unpack{EXE}")) + sorted(ROOT.glob(f"wt-unpack*/wt-unpack{EXE}"))
     if not hits:
-        sys.exit("wt-unpack.exe not found next to the project; pass --wt-unpack")
+        sys.exit(f"wt-unpack{EXE} not found next to the project (see README); pass --wt-unpack")
     return hits[-1]
 
 
@@ -95,39 +101,27 @@ def first(v):
 
 
 def shell_from_bullet(b, ammo_key):
-    # Cx may be missing (many WW2 guns): the game then uses a built-in default we cannot read; see estimate_cx()
+    # Cx may be missing (many WW2 guns): the game then uses a built-in default, see DEFAULT_CX
     if not isinstance(b, dict) or "speed" not in b or "mass" not in b:
         return None
     b = {k: first(b[k]) for k in ("speed", "mass", "Cx", "caliber", "ballisticCaliber", "maxDistance", "bulletName", "bulletType") if k in b}
     cal = b.get("ballisticCaliber") or b.get("caliber")
     if not isinstance(cal, (int, float)) or not cal or b["mass"] <= 0 or b["speed"] <= 0:
         return None
-    return {
+    stated = isinstance(b.get("Cx"), (int, float))
+    s = {
         "ammo": ammo_key,
         "id": b.get("bulletName", ammo_key),
         "type": b.get("bulletType", "?"),
         "v0": round(float(b["speed"]), 3),
         "m": float(b["mass"]),
         "cal": float(cal),  # drag reference diameter (ballisticCaliber for sub-calibre rounds)
-        "cx": float(b["Cx"]) if isinstance(b.get("Cx"), (int, float)) else None,
+        "cx": float(b["Cx"]) if stated else DEFAULT_CX,
         "maxDist": float(b.get("maxDistance", 0) or 0),
     }
-
-
-def estimate_cx(tanks):
-    """Fill shells without Cx with the median Cx of shells of the same bulletType (else the same type family,
-    e.g. "apcbc", else all shells) and mark them cxEst. The game's own default is not in the data files."""
-    by_type, by_family, everything = {}, {}, []
-    shells = [s for t in tanks for g in t["guns"] for s in g["shells"]]
-    for s in shells:
-        if s["cx"] is not None:
-            by_type.setdefault(s["type"], []).append(s["cx"])
-            by_family.setdefault(s["type"].split("_")[0], []).append(s["cx"])
-            everything.append(s["cx"])
-    for s in shells:
-        if s["cx"] is None:
-            pool = by_type.get(s["type"]) or by_family.get(s["type"].split("_")[0]) or everything
-            s["cx"], s["cxEst"] = round(float(np.median(pool)), 4), True
+    if not stated:
+        s["cxEst"] = True
+    return s
 
 
 def shells_of_weapon(w):
@@ -143,6 +137,41 @@ def shells_of_weapon(w):
     return out
 
 
+def gun_limits(w):
+    """How far a gun mount turns and elevates, degrees relative to the hull: `pitch` straight ahead; `yaw` (+ = right)
+    when it can't turn all the way round; `rows` [yaw from, yaw to, pitch from, pitch to] when the pitch depends on
+    where the gun points (over the engine deck). The first row that holds a yaw counts; the last one is the plain limits."""
+    lim = w.get("limits") or {}
+    pitch, yaw = [[float(x) for x in lim.get(k) or d] for k, d in (("pitch", [-10.0, 20.0]), ("yaw", [-180.0, 180.0]))]
+    rows = [r for v in (w.get("limitsTable") or {}).values() if isinstance(v, list) for r in (v if isinstance(v[0], list) else [v])]
+    rows = [r for r in rows if len(r) == 4 and r[0] <= r[1] and r[2] <= r[3]]
+    out = {"pitch": next((r[2:] for r in rows if r[0] <= 0 <= r[1]), pitch)}
+    if yaw[1] - yaw[0] < 359:
+        out["yaw"] = yaw
+    if rows:
+        out["rows"] = rows + [[-180.0, 180.0, *pitch]]
+    return out
+
+
+def gun_heights(game, tanks, nodes):
+    """Sets each gun's `h`, the height of its pivot over the ground, from the tank's skeleton (via objects/).
+    nodes: (tank id, weapon) -> name of the skeleton's gun node."""
+    if not OBJECTS_EXE.exists():
+        print(f"no gun heights: {OBJECTS_EXE} is not built (see README)", file=sys.stderr)
+        return
+    want = {(t["model"], nodes[t["id"], g["weapon"]]) for t in tanks if t["model"] for g in t["guns"] if (t["id"], g["weapon"]) in nodes}
+    r = subprocess.run([str(OBJECTS_EXE), str(game), "guns"], input="".join(f"{m} {n}\n" for m, n in sorted(want)), capture_output=True, text=True, encoding="utf-8")
+    if r.returncode:
+        raise RuntimeError(f"wtv-objects guns failed:\n{r.stderr[-2000:]}")
+    height = {(m, n): float(h) for m, n, h in (line.split() for line in r.stdout.splitlines())}
+    for t in tanks:
+        for g in t["guns"]:
+            h = height.get((t["model"], nodes.get((t["id"], g["weapon"]))))
+            if h is not None:
+                g["h"] = round(h, 3)
+    print(f"gun heights: {sum('h' in g for t in tanks for g in t['guns'])} of {sum(len(t['guns']) for t in tanks)} guns")
+
+
 def stock_spread(char):
     """Per module name, how much it widens a gun's spread while not researched: (horizontal, vertical) factors
     (char.vromfs config/modifications: effects of modules with invertEnableLogic, e.g. Adjustment of Fire)."""
@@ -155,9 +184,10 @@ def stock_spread(char):
     return out
 
 
-def extract_tanks(aces, names, spread_mods=None):
+def extract_tanks(aces, names, spread_mods=None, game=None):
     tank_dir = aces / "gamedata" / "units" / "tankmodels"
     weapon_cache = {}
+    nodes = {}  # (tank id, weapon) -> the skeleton node the gun pitches about
     tanks = []
     for f in sorted(tank_dir.glob("*.blk.json")):
         tid = f.name[: -len(".blk.json")]
@@ -188,10 +218,12 @@ def extract_tanks(aces, names, spread_mods=None):
                 shells = shells_of_weapon(w)
                 if not shells:
                     continue
-                pitch = (d.get("limits") or {}).get("pitch") or [-10.0, 20.0]
                 for s in shells:
                     s["name"] = names.get(s["id"].lower(), s["id"])
-                gun = {"weapon": Path(p).stem, "pitch": [float(pitch[0]), float(pitch[1])], "shells": shells}
+                gun = {"weapon": Path(p).stem, **gun_limits(d), "shells": shells}
+                node = (d.get("turret") or {}).get("gun")
+                if isinstance(node, str):
+                    nodes[tid, gun["weapon"]] = node
                 h = w.get("maxDeltaAngle")
                 if isinstance(h, (int, float)):
                     # the largest angle a shot leaves the bore line by, in degrees (all modules researched)
@@ -212,7 +244,8 @@ def extract_tanks(aces, names, spread_mods=None):
             if stock != [1.0, 1.0]:
                 rec["stock"] = [round(stock[0], 4), round(stock[1], 4)]
             tanks.append(rec)
-    estimate_cx(tanks)
+    if game:
+        gun_heights(game, tanks, nodes)
     return tanks
 
 
@@ -577,9 +610,54 @@ def map_bounds(text):
 
 
 def water_level(text, hmin):
-    """The level's water plane height (top-level water_level:r), or None when it has none or no ground lies below it."""
+    """The level's water plane height (top-level water_level:r, 0 when the settings leave it out), or None when it has no
+    settings or no ground lies below it."""
     m = re.search(r"^water_level:r\s*=\s*([-\d.eE+]+)", text, re.M)
-    return float(m.group(1)) if m and float(m.group(1)) > hmin else None
+    level = float(m.group(1)) if m else 0.0
+    return level if text and level > hmin else None
+
+
+def sector_grid(text):
+    """[x, z, step, size] of the level's own sectors, shown for missions without a battle area: its north-west corner, the side of a sector
+    and of the whole grid, metres; None when the level has none. Nested blocks (other modes' grids) are indented."""
+    def p2(key):
+        m = re.search(rf"^{key}:p2\s*=\s*([-\d.eE+]+)\s*,\s*([-\d.eE+]+)", text, re.M)
+        return m and (float(m.group(1)), float(m.group(2)))
+    step, size, zero, b = p2("tankGridSteps"), p2("tankGridSize"), p2("tankGridZeroPoint"), map_bounds(text)
+    if not (step and size and (zero or b)):
+        return None
+    x, z = zero or (b[0], b[3])
+    return [x, z, step[0], min([size[0]] + ([b[2] - x, z - b[1]] if b else []))]  # some are larger than the map
+
+
+def level_land(game, level, meta, w, h, cell, tmp):
+    """(landmesh heights on the map's grid, lakes as [height, [x, z, x, z, x, z, ..] of their triangles]) via objects/."""
+    if not OBJECTS_EXE.exists():
+        print(f"no cliffs, river banks or lakes in the ground: {OBJECTS_EXE} is not built (see README)", file=sys.stderr)
+        return None, []
+    out = tmp / f"{level}.land"
+    r = subprocess.run([str(OBJECTS_EXE), str(game), "land", level, *(str(v) for v in (meta["origin_x"], meta["origin_z"], cell, w, h)), str(out)],
+                       capture_output=True, text=True, encoding="utf-8")
+    if r.returncode:
+        raise RuntimeError(f"wtv-objects land {level} failed: {r.stderr[-2000:]}")
+    land = np.fromfile(out, "<f4").reshape(h, w)
+    out.unlink()
+    lakes = {}
+    for line in r.stdout.splitlines():
+        if line.strip():
+            y, *xz = map(float, line.split())
+            lakes.setdefault(round(y, 2), []).extend(round(v, 1) for v in xz)
+    return land, [[y, t] for y, t in lakes.items()]
+
+
+def merge_land(h, lo, hi, land):
+    """The ground as the game has it, the higher of the heightmap (u16 over lo..hi) and the landmesh: (u16, lo, hi)."""
+    m = lo + h.astype(np.float64) / 65535 * (hi - lo)
+    if not (land > m).any():
+        return h, lo, hi
+    m = np.maximum(m, land)
+    top = float(max(hi, m.max()))
+    return np.rint((m - lo) / (top - lo) * 65535).astype(np.uint16), lo, top
 
 
 def extract_map(exe, game, level, missions, tmp, out_dir, far=False):
@@ -599,14 +677,18 @@ def extract_map(exe, game, level, missions, tmp, out_dir, far=False):
     if stride > 1:
         h = np.ascontiguousarray(h[::stride, ::stride])  # shortcut: strided, not filtered; fine for >8 km landmesh maps
         cell *= stride
-    blob = base64.b64encode(zlib.compress(h.astype("<u2").tobytes(), 6)).decode("ascii")
     settings = level_settings(exe, game, level)
+    hmin, hmax = float(meta["height_min"]), float(meta["height_max"])
+    land, lakes = level_land(game, level, meta, h.shape[1], h.shape[0], cell, tmp)
+    if land is not None and not far:  # the whole level's heights come from the landmesh already
+        h, hmin, hmax = merge_land(h, hmin, hmax, land)
+    blob = base64.b64encode(zlib.compress(h.astype("<u2").tobytes(), 6)).decode("ascii")
     info = {
         "name": name, "bounds": map_bounds(settings), "width": int(h.shape[1]), "height": int(h.shape[0]), "cell": cell,
         "ox": float(meta["origin_x"]), "oz": float(meta["origin_z"]),
-        "hmin": float(meta["height_min"]), "hmax": float(meta["height_max"]),
+        "hmin": hmin, "hmax": hmax,
         "source": meta.get("source", "?"), "missions": missions,
-        "water": water_level(settings, float(meta["height_min"])),
+        "water": water_level(settings, hmin), "lakes": lakes, "sectors": sector_grid(settings),
     }
     js = "WTV_MAP(" + json.dumps(info, separators=(",", ":"))[:-1] + ',"h":"' + blob + '"});\n'
     (out_dir / f"{name}.js").write_text(js, encoding="ascii")
@@ -620,7 +702,7 @@ def keep_objects(maps, out_dir):
         m["ground"] = (out_dir / f"{m['name']}.tex.js").exists()
 
 
-OBJECTS_EXE = Path(__file__).resolve().parent / "objects" / "target" / "release" / "wtv-objects.exe"
+OBJECTS_EXE = Path(__file__).resolve().parent / "objects" / "target" / "release" / f"wtv-objects{EXE}"
 
 
 def extract_objects(game, maps, tmp, out_dir):
@@ -704,7 +786,7 @@ def main():
             run(exe, "extract", game / "aces.vromfs.bin", "-o", tmp / "og", "--blk", "json", "--filter", "gamedata/objectgroups")
 
         names = load_lang(tmp / "lang")
-        tanks = extract_tanks(tmp / "aces", names, stock_spread(tmp / "char"))
+        tanks = extract_tanks(tmp / "aces", names, stock_spread(tmp / "char"), game)
         print(f"tanks: {len(tanks)}")
         by_level = extract_missions(tmp / "mis")
         if a.far:

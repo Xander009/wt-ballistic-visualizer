@@ -13,6 +13,8 @@ struct U {
     tiles: array<vec4<f32>, 8>, // detail texture tile sizes in metres (32)
     cut: vec4<f32>,     // x0, z0, x1, z1: the whole level's terrain and water leave this out (the tank map is there)
     cuts: array<vec4<f32>, 16>, // more such rects, flags.z of them (the whole level: under the airfield and heli pad patches)
+    sec: vec4<f32>,     // the game's map sectors: x, z of the first one's north-west corner, a sector's side
+    seen: vec4<f32>,    // what the game's map shows: x, z of the north-west corner, its side
 };
 @group(0) @binding(0) var<uniform> u: U;
 @group(0) @binding(1) var tH: texture_2d<f32>;        // heights, row j = z index j
@@ -23,6 +25,13 @@ struct U {
 @group(0) @binding(6) var tDet: texture_2d_array<f32>;
 @group(0) @binding(7) var sLin: sampler;
 @group(0) @binding(8) var sNear: sampler;
+
+@vertex fn vs_lake(@location(0) p: vec3f) -> WOut {
+    var o: WOut;
+    o.p = p;
+    o.pos = u.vp * vec4f(p, 1.0);
+    return o;
+}
 
 fn fog(col: vec3f, p: vec3f) -> vec3f {
     return mix(col, u.sky.rgb, 0.7 * (1.0 - exp(-distance(p, u.eye.xyz) / 20000.0)));
@@ -74,9 +83,11 @@ struct TOut { @builtin(position) pos: vec4f, @location(0) p: vec3f };
     if (n.y < 0.0) { n = -n; }
     col *= 0.8 + 0.3 * max(dot(n, u.light.xyz), 0.0);
     col = zones(col, p);
-    let q = p.xz / 100.0;
-    let gd = abs(fract(q - 0.5) - 0.5) / fwidth(q);
-    col = mix(col, vec3f(1.0), u.flags.x * 0.18 * (1.0 - min(min(gd.x, gd.y), 1.0)));
+    let q = vec2f(p.x - u.sec.x, u.sec.y - p.z) / u.sec.z;
+    let s = vec2f(p.x - u.seen.x, u.seen.y - p.z);
+    let gd = min(abs(fract(q - 0.5) - 0.5) / fwidth(q), min(abs(s), abs(s - u.seen.z)) / fwidth(s));
+    let in_grid = all(s >= vec2f(-1.0)) && all(s <= vec2f(u.seen.z + 1.0));
+    col = mix(col, vec3f(1.0), select(0.0, u.flags.x, in_grid) * 0.4 * (1.0 - min(min(gd.x, gd.y) * 0.7, 1.0)));
     let ou = (p.xz - u.ov.xy) * u.ov.z;
     let t = textureSampleLevel(tO, sNear, ou, 0.0);
     let inside = u.ov.w > 0.0 && all(ou >= vec2f(0.0)) && all(ou <= vec2f(1.0));

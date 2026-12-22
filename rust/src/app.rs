@@ -7,7 +7,7 @@ use std::sync::Arc;
 use gpui::prelude::FluentBuilder;
 use gpui::*;
 use gpui_component::{
-    IndexPath, Sizable,
+    ActiveTheme, IndexPath, Sizable,
     button::{Button, ButtonVariants},
     checkbox::Checkbox,
     input::{Input, InputEvent, InputState},
@@ -202,6 +202,8 @@ pub struct Viewer {
     pub water: Option<Layer>,
     pub zones_img: Option<(String, Layer, f64)>,
     pub overlay: Option<(Overlay, Layer)>,
+    /// what the overlay was computed from (scene::sweep_key)
+    overlay_key: String,
     pub mission: usize,
     /// the battle rank picked for rank-dependent mission content (see rank_spans)
     pub rank: u32,
@@ -240,7 +242,7 @@ impl Viewer {
         let store = Arc::new(data::Store::open());
         let (index, load_err) = match data::load_index(&store) {
             Ok(i) => (Arc::new(i), None),
-            Err(e) => (Arc::new(Index { maps: vec![], tanks: vec![] }), Some(format!("No map data ({}): {e:#}. Use the bundled build, or put the data folder next to wtv.exe.", store.describe()))),
+            Err(e) => (Arc::new(Index { maps: vec![], tanks: vec![] }), Some(format!("No map data ({}): {e:#}. Use the bundled build, or put the data folder next to the program.", store.describe()))),
         };
         let last = Last::load();
         let map_items: Vec<Item> = index.maps.iter().enumerate().map(|(i, m)| Item { title: map_title(&m.name).into(), search: m.name.clone(), value: i, note: Some(format!("{:.1} km", m.width as f64 * m.cell / 1000.0).into()) }).collect();
@@ -280,7 +282,7 @@ impl Viewer {
         let mut this = Self {
             store, index, focus: cx.focus_handle(), map_sel, tank_sel, mission_sel, mode_sel, view_sel, shell_sel, detail_sel, perf_sel,
             pmin, pmax, range, gun_h, tgt_h, sw,
-            map: None, map_gen: 0, map_img: None, far_img: None, far_water: None, groups_cur: None, water: None, zones_img: None, overlay: None,
+            map: None, map_gen: 0, map_img: None, far_img: None, far_water: None, groups_cur: None, water: None, zones_img: None, overlay: None, overlay_key: String::new(),
             mission: 0, rank: RANK_TOP, mode: GameMode::Realistic, view_mode: ViewMode::Map2D, detail: 2, perf: Perf::Balanced,
             tank: tank_i, gun_shell: (0, 0), a: None, b: None, heading: None, hidden_red: Default::default(), red_open: false, drive_keys: Default::default(), driving: false, aim: None, high: None,
             view: View2D { cx: 0.0, cz: 0.0, s: 0.25 }, map_bounds: Bounds::default(), drag: None, hud: String::new(),
@@ -315,7 +317,11 @@ impl Viewer {
             let k = tank.and_then(|t| t.stock).filter(|_| !self.sw.on(Sw::Researched)).unwrap_or([1.0, 1.0]);
             [h * k[0], v * k[1]]
         });
-        Params { p_min: f(&self.pmin, -10.0), p_max: f(&self.pmax, 20.0), range: f(&self.range, 2500.0).max(100.0), gun_h: f(&self.gun_h, 2.0), tgt_h: f(&self.tgt_h, 1.5), spread }
+        let (p_min, p_max) = (f(&self.pmin, -10.0), f(&self.pmax, 20.0));
+        let gun = tank.and_then(|t| t.guns.get(self.gun_shell.0));
+        // typed in limits count in every direction, the gun's own depend on it
+        let rows = gun.filter(|g| g.pitch == [p_min, p_max]).map_or(vec![], |g| g.rows.clone());
+        Params { p_min, p_max, yaw: gun.and_then(|g| g.yaw), rows, range: f(&self.range, 2500.0).max(100.0), gun_h: f(&self.gun_h, 2.0), tgt_h: f(&self.tgt_h, 1.5), spread }
     }
 
     /// The mission's areas for the game mode, without the red zones switched off in the list.
@@ -359,6 +365,11 @@ impl Viewer {
         }
         self.v3.dirty();
         cx.notify();
+    }
+    /// The sectors the game's map shows in the selected mission.
+    pub fn sectors(&self) -> Option<scene::Sectors> {
+        let m = &self.map.as_ref()?.meta;
+        scene::battle_sectors(&self.all_areas(), m.bounds).or(m.sectors.map(scene::Sectors::of_level))
     }
     fn zones(&self) -> Zones {
         Zones::of(&self.areas())
@@ -458,7 +469,7 @@ impl Viewer {
                     match data::load_far(&dir, &entry.name, f) {
                         Ok((fm, groups)) => {
                             far_img = Some(raster::compose(&fm));
-                            far_water = fm.meta.water.map(|lvl| raster::water(&fm.t, lvl));
+                            far_water = raster::water(&fm.t, fm.meta.water, &fm.meta.lakes);
                             // the ground of every airfield and heli pad the missions place (A and B can stand there)
                             let mut patches = vec![];
                             if let Some(g) = &groups {
@@ -523,7 +534,7 @@ impl Viewer {
         let names: Vec<String> = map.meta.missions.iter().map(|m| m.name.clone()).collect();
         self.mission = names.iter().position(|n| n.ends_with("_dom")).unwrap_or(0);
         let (mission, gen_items) = (self.mission, items(if names.is_empty() { vec!["(none)".to_string()] } else { names }));
-        self.water = map.meta.water.map(|lvl| Layer::new(raster::water(&map.t, lvl)));
+        self.water = raster::water(&map.t, map.meta.water, &map.meta.lakes).map(Layer::new);
         self.map = Some(map);
         self.map_img = Some(Layer::new(img));
         self.zones_img = None;
@@ -591,6 +602,7 @@ impl Viewer {
         }
         if let (Some(s), Some(b)) = (std::env::var("WTV_SCALE").ok().and_then(|s| s.parse().ok()), self.b) {
             (self.view.cx, self.view.cz, self.view.s) = (b.x, b.z, s); // close up on B (screenshots)
+            self.v3.fit(&map.t, b.x, b.z, 900.0 / s);
         }
     }
 
@@ -616,7 +628,7 @@ impl Viewer {
         for (gi, g) in t.guns.iter().enumerate() {
             for (si, s) in g.shells.iter().enumerate() {
                 keys.push((gi, si));
-                titles.push(format!("{}{} ({}) {} m/s{}", if t.guns.len() > 1 { format!("{}: ", g.weapon) } else { String::new() }, s.name, s.kind.trim_end_matches("_tank"), s.v0.round(), if s.cx_est { " · est. drag" } else { "" }));
+                titles.push(format!("{}{} ({}) {} m/s{}", if t.guns.len() > 1 { format!("{}: ", g.weapon) } else { String::new() }, s.name, s.kind.trim_end_matches("_tank"), s.v0.round(), if s.cx_est { " · default drag" } else { "" }));
             }
         }
         let k = shell_key.and_then(|k| keys.iter().position(|q| format!("{}:{}", q.0, q.1) == k)).unwrap_or(0);
@@ -633,9 +645,11 @@ impl Viewer {
         let t = &self.index.tanks[self.tank];
         let keys: Vec<(usize, usize)> = t.guns.iter().enumerate().flat_map(|(gi, g)| (0..g.shells.len()).map(move |si| (gi, si))).collect();
         self.gun_shell = keys.get(k).copied().unwrap_or((0, 0));
-        let pitch = t.guns.get(self.gun_shell.0).map_or([-10.0, 20.0], |g| g.pitch);
+        let gun = t.guns.get(self.gun_shell.0);
+        let (pitch, height) = (gun.map_or([-10.0, 20.0], |g| g.pitch), gun.and_then(|g| g.h).unwrap_or(2.0));
         self.pmin.update(cx, |s, cx| s.set_value(pitch[0].to_string(), window, cx));
         self.pmax.update(cx, |s, cx| s.set_value(pitch[1].to_string(), window, cx));
+        self.gun_h.update(cx, |s, cx| s.set_value(format!("{height:.2}"), window, cx));
         self.remember(cx);
         self.update_aim(cx);
     }
@@ -688,7 +702,7 @@ impl Viewer {
         self.aim = None;
         let p = self.params(cx);
         if let (Some(map), Some(sh), Some(a), Some(b), Some(tc), Some(ts)) = (self.map.as_ref(), self.shell(), self.a, self.b, self.tc(), self.ts()) {
-            self.aim = Some(scene::compute_aim(map, tc, ts, sh, a, b, &p));
+            self.aim = Some(scene::compute_aim(map, tc, ts, sh, a, b, self.hull_heading().unwrap_or_default(), &p));
         }
         self.v3.dirty();
         cx.notify();
@@ -734,16 +748,11 @@ impl Viewer {
         cx.notify();
     }
 
-    fn run_sweep(&mut self, kind: SweepKind, cx: &mut Context<Self>) {
-        let (Some(map), Some(shell)) = (self.map.clone(), self.shell().cloned()) else { return };
-        let pt = if kind == SweepKind::Hit { self.b } else { self.a };
-        let Some(pt) = pt else {
-            self.set_status(if kind == SweepKind::Hit { "Place B first (right click)." } else { "Place A first (left click)." }, true);
-            cx.notify();
-            return;
-        };
+    /// What a sweep started now would use, and its key; None: no map, shell or point yet.
+    fn sweep_input(&self, kind: SweepKind, cx: &App) -> Option<(Arc<LoadedMap>, Shell, Pt, Params, bool, Option<Zones>, String)> {
+        let (map, shell) = (self.map.clone()?, self.shell()?.clone());
+        let pt = if kind == SweepKind::Hit { self.b } else { self.a }?;
         let p = self.params(cx);
-        let perf = self.perf;
         let veg = self.sw.on(if kind == SweepKind::View { Sw::VegSight } else { Sw::VegShots });
         // Reach: targets may stand in red zones (each team's apply to the other team), so only the battle area clips.
         // Hit B: shooter positions, which red zones rule out.
@@ -754,8 +763,23 @@ impl Viewer {
             }
             z
         });
+        let key = scene::sweep_key(kind, Arc::as_ptr(&map) as usize, &shell, pt, &p, veg, zones.as_ref());
+        Some((map, shell, pt, p, veg, zones, key))
+    }
+
+    fn run_sweep(&mut self, kind: SweepKind, cx: &mut Context<Self>) {
+        if self.map.is_none() || self.shell().is_none() {
+            return;
+        }
+        let Some((map, shell, pt, p, veg, zones, key)) = self.sweep_input(kind, cx) else {
+            self.set_status(if kind == SweepKind::Hit { "Place B first (right click)." } else { "Place A first (left click)." }, true);
+            cx.notify();
+            return;
+        };
+        let perf = self.perf;
         let label = match kind { SweepKind::Reach => "Reach from A", SweepKind::Hit => "Hit B", SweepKind::View => "Visibility from A" };
-        self.set_status(format!("{label}: computing on {} threads…", rayon::current_num_threads()), false);
+        let busy = format!("{label}: computing on {} threads…", rayon::current_num_threads());
+        self.set_status(busy.clone(), false);
         let t0 = std::time::Instant::now();
         self.sweeping = Some(cx.spawn(async move |this, cx| {
             let ov = cx.background_spawn(async move {
@@ -763,11 +787,20 @@ impl Viewer {
                 scene::run_sweep(kind, &map, t, &shell, pt, &p, perf, zones.as_ref())
             }).await;
             this.update(cx, |this, cx| {
+                this.sweeping = None;
+                if this.sweep_input(kind, cx).is_none_or(|i| i.6 != key) {
+                    // another map, tank or point since: this result belongs to none of what is on screen
+                    if this.status.0 == busy {
+                        this.set_status(format!("{label}: settings changed meanwhile, run it again"), false);
+                    }
+                    cx.notify();
+                    return;
+                }
+                this.overlay_key = key;
                 let what = match kind { SweepKind::Reach => "Reach", SweepKind::Hit => "Hit", SweepKind::View => "Visible" };
                 this.set_status(format!("{what}: {:.2} km² in {:.1} s", ov.km2, t0.elapsed().as_secs_f64()), false);
                 let layer = Layer::new(ov.img.clone());
                 this.overlay = Some((ov, layer));
-                this.sweeping = None;
                 this.v3.dirty();
                 cx.notify();
             }).ok();
@@ -982,7 +1015,12 @@ struct Last {
 }
 impl Last {
     fn path() -> Option<PathBuf> {
-        std::env::var_os("APPDATA").map(|d| PathBuf::from(d).join("wtv-viewer.json"))
+        let dir = if cfg!(windows) {
+            std::env::var_os("APPDATA").map(PathBuf::from)
+        } else {
+            std::env::var_os("XDG_CONFIG_HOME").map(PathBuf::from).or_else(|| std::env::home_dir().map(|h| h.join(".config")))
+        };
+        dir.map(|d| d.join("wtv-viewer.json"))
     }
     fn load() -> Self {
         Self::path().and_then(|p| std::fs::read(p).ok()).and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default()
@@ -1101,7 +1139,7 @@ impl Viewer {
                 .child(self.switch("sw-caps", Sw::Caps, "Capture zones and spawns", None, Some(0xf2d14b), cx))
                 .when(self.map.as_ref().is_some_and(|m| m.far.is_some()), |d| d.child(self.switch("sw-air", Sw::Air, "Aircraft and helicopter spawns", Some("Heli pads, airfields, their AA guns and the spawns in the air (whole level)"), Some(COL_HELI), cx)))
                 .child(self.switch("sw-water", Sw::Water, "Water", None, Some(0x3c8cc0), cx))
-                .child(self.switch("sw-grid", Sw::Grid, "100 m grid", None, None, cx))
+                .child(self.switch("sw-grid", Sw::Grid, "Sectors (as on the game's map)", None, None, cx))
                 .child(self.switch("sw-build", Sw::Build, "Objects in 3D", Some("Buildings always block"), None, cx))
                 .child(self.switch("sw-trees", Sw::Trees, "Trees and bushes in 3D", None, None, cx))
                 .child(self.switch("sw-tanks", Sw::Tanks, "Tank models in 3D", Some("At A your tank, at B a T-72A, facing each other"), None, cx))
@@ -1114,7 +1152,7 @@ impl Viewer {
                 .child(div().flex().gap_2().child(field("Pitch min °", Input::new(&self.pmin).small())).child(field("Pitch max °", Input::new(&self.pmax).small())).child(field("Max range m", Input::new(&self.range).small())))
                 .child(div().flex().gap_2().child(field("Gun height m", Input::new(&self.gun_h).small())).child(field("Target height m", Input::new(&self.tgt_h).small()))))
             .child(card("Aim A → B")
-                .child(div().flex().flex_col().font_family("Consolas").text_xs().children(aim_lines.into_iter().map(|(s, k)| {
+                .child(div().flex().flex_col().font_family(cx.theme().mono_font_family.clone()).text_xs().children(aim_lines.into_iter().map(|(s, k)| {
                     div().min_h(px(14.)).text_color(rgb([0xd8dde2, 0x58c472, 0xe2574c][k as usize])).child(s)
                 })))
                 .child(self.switch("sw-arc", Sw::Arc, "Shell arc in 3D", Some("Path, drop curtain, apex and impact"), None, cx))
@@ -1155,6 +1193,10 @@ impl Render for Viewer {
         }
         if let Some(i) = self.pending_view.take() {
             self.view_sel.update(cx, |s, cx| s.set_selected_index(Some(IndexPath::new(i)), window, cx));
+        }
+        if self.overlay.as_ref().is_some_and(|(o, _)| self.sweep_input(o.kind, cx).is_none_or(|i| i.6 != self.overlay_key)) {
+            self.overlay = None; // it no longer shows what the settings give
+            self.v3.dirty();
         }
         let me = cx.entity();
         let border_on = self.sw.on(Sw::Border);
@@ -1208,7 +1250,7 @@ impl Render for Viewer {
                     .on_mouse_up(MouseButton::Right, cx.listener(Self::mouse_up))
                     .on_scroll(cx.listener(Self::wheel))
                     .child(map_canvas)
-                    .when(!self.hud.is_empty(), |d| d.child(glass().top_2().left_2().font_family("Consolas").child(self.hud.clone())))
+                    .when(!self.hud.is_empty(), |d| d.child(glass().top_2().left_2().font_family(cx.theme().mono_font_family.clone()).child(self.hud.clone())))
                     .when(!self.status.0.is_empty(), |d| d.child(glass().top_2().right_2().when(self.status.1, |d| d.text_color(rgb(0xff8a80))).child(self.status.0.clone())))
                     .child(div().absolute().top_2().w_full().flex().justify_center().gap_2()
                         .when(pt_btns && self.a.is_some(), |d| d.child(pill("btn-rm-a", "Remove A").on_click(cx.listener(|this, _, _, cx| { this.a = None; this.heading = None; this.update_aim(cx); }))))
